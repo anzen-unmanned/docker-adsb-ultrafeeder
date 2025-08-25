@@ -884,11 +884,68 @@ Legacy: **We recommend AGAINST enabling this feature** as it has been replaced w
 | `TIMELAPSE1090_INTERVAL` | Snapshot interval in seconds                                                                                                    | `10`    |
 | `TIMELAPSE1090_HISTORY`  | Time saved in hours                                                                                                             | `24`    |
 
-## Updating your location with GPSD
+## Updating your location with GPS
 
-This feature enables you to deploy Ultrafeeder while you are moving around. It will read your current longitude/latitude/altitude from a GPS unit that is connected to `gpsd` on your host system, and ensure that the map will show your current location. It will also restart any `mlat-client` instances once it detects that you moved from your previous location.
+Ultrafeeder supports dynamic GPS location updates for mobile installations. There are two methods available:
 
-### Basic Installation and Configuration of your GPS hardware and `gpsd` drivers
+1. **Direct NMEA GPS** (Recommended - simpler setup, no host dependencies)
+2. **GPSD** (Advanced - requires host configuration)
+
+Both methods will automatically update your location and restart MLAT clients when movement is detected.
+
+### Method 1: Direct NMEA GPS (Recommended)
+
+This method reads NMEA data directly from a GPS device or network stream without requiring any host system configuration.
+
+#### Serial GPS Device Setup
+
+For USB GPS devices (like VK-162, BU-353, or any NMEA-compatible GPS):
+
+```yaml
+services:
+  ultrafeeder:
+    environment:
+      # Enable NMEA GPS
+      - NMEA_GPS_ENABLE=true
+      - GPS_SOURCE=serial
+      - GPS_SERIAL_PORT=/dev/ttyUSB0  # or /dev/ttyACM0 for some devices
+      - GPS_SERIAL_BAUD=9600           # Most GPS devices use 9600
+      # Optional: Fine-tune behavior
+      - GPS_MIN_DISTANCE=20            # Min distance (meters) before updating
+      - GPS_CHECK_INTERVAL=30          # Check interval (seconds)
+      - GPS_DEBUG=true                 # Enable debug logging
+    devices:
+      - /dev/ttyUSB0:/dev/ttyUSB0      # Pass through the GPS device
+```
+
+#### Network NMEA Stream Setup
+
+For NMEA data available over TCP (e.g., from ship navigation systems):
+
+```yaml
+services:
+  ultrafeeder:
+    environment:
+      # Enable NMEA GPS
+      - NMEA_GPS_ENABLE=true
+      - GPS_SOURCE=network
+      - GPS_NETWORK_HOST=192.168.1.100  # IP of NMEA source
+      - GPS_NETWORK_PORT=10110          # TCP port
+      # Optional: Fine-tune behavior
+      - GPS_MIN_DISTANCE=20
+      - GPS_CHECK_INTERVAL=30
+```
+
+#### Supported NMEA Sentences
+
+The direct NMEA reader supports:
+- **GPGGA/GNGGA**: GPS fix data with position and altitude
+- **GPRMC/GNRMC**: Recommended minimum data with position
+
+### Method 2: GPSD (Advanced)
+
+
+#### Basic Installation and Configuration of your GPS hardware and `gpsd` drivers
 
 The simplest way of getting this to work is to acquire a ["VK163" USB GPS "Mouse"](https://a.co/d/0D7Tj0n), similar to the one in the link. You can connect this mouse to any USB port on your machine.
 
@@ -949,25 +1006,36 @@ This will:
 
 If you have any issues, readsb will use verbose output if you add the `GPSD_DEBUG=true` as an environment variable.
 
-### Optional parameters regulating the restart of `mlat-client` when the location changes
+### GPS Configuration Parameters
 
-The following parameters are all optional and are subject to change.  These variables should be added to the environment section of your docker-compose.yml. They will not work if entered into the .env file. You don't need to set them unless you want to change the default behavior.
+The following parameters work with both NMEA and GPSD methods. Add them to the environment section of your docker-compose.yml:
 
-| Environment Variable | Purpose | Default |
-| -------------------- | ------- | ------- |
-| `GPSD_MIN_DISTANCE` | Distance (in meters) that your station must move before it's considered moving (maximum 40 meters) | `20` (meters) |
-| `GPSD_MLAT_WAIT` | The wait period (in seconds) your station must be stationary before mlat is started (minimum 90 seconds) | `90` (seconds) |
-| `GPSD_CHECK_INTERVAL` | How often the container checks for updated location information. (minimum 5 seconds) | `30` (seconds) |
+| Environment Variable | Purpose | Default | Applies To |
+| -------------------- | ------- | ------- | ---------- |
+| `NMEA_GPS_ENABLE` | Enable direct NMEA GPS reading | `false` | NMEA only |
+| `GPS_SOURCE` | GPS source type: `serial` or `network` | `serial` | NMEA only |
+| `GPS_SERIAL_PORT` | Serial port device path | `/dev/ttyUSB0` | NMEA serial |
+| `GPS_SERIAL_BAUD` | Serial port baud rate | `9600` | NMEA serial |
+| `GPS_NETWORK_HOST` | Network NMEA source IP/hostname | `localhost` | NMEA network |
+| `GPS_NETWORK_PORT` | Network NMEA TCP port | `10110` | NMEA network |
+| `GPS_MIN_DISTANCE` / `GPSD_MIN_DISTANCE` | Minimum movement before location update (1-40 meters) | `20` | Both |
+| `GPS_MLAT_WAIT` / `GPSD_MLAT_WAIT` | Wait time after movement before restarting MLAT (min 90 seconds) | `90` | Both |
+| `GPS_CHECK_INTERVAL` / `GPSD_CHECK_INTERVAL` | How often to check for location updates (min 5 seconds) | `30` | Both |
+| `GPS_DEBUG` / `GPSD_DEBUG` | Enable GPS debug logging | `false` | Both |
 
-See example below:
+Example configuration combining all options:
 
 ```yaml
     environment:
-    ...
-      - GPSD_MIN_DISTANCE=20
-      - GPSD_MLAT_WAIT=90
-      - GPSD_CHECK_INTERVAL=30
-    ...
+      # For NMEA GPS:
+      - NMEA_GPS_ENABLE=true
+      - GPS_SOURCE=serial
+      - GPS_SERIAL_PORT=/dev/ttyUSB0
+      # Common parameters (work with both methods):
+      - GPS_MIN_DISTANCE=20
+      - GPS_MLAT_WAIT=90
+      - GPS_CHECK_INTERVAL=30
+      - GPS_DEBUG=true
 ```
 
 ## Web Pages

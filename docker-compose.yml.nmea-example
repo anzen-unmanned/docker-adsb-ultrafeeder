@@ -1,0 +1,108 @@
+# Example docker-compose.yml configuration for NMEA GPS support
+# This shows both serial and network GPS configurations
+
+services:
+  # Example 1: USB GPS Device (Most Common)
+  ultrafeeder-usb-gps:
+    image: ghcr.io/sdr-enthusiasts/docker-adsb-ultrafeeder
+    container_name: ultrafeeder
+    hostname: ultrafeeder
+    restart: unless-stopped
+    device_cgroup_rules:
+      - "c 189:* rwm"
+    ports:
+      - 8080:80
+    environment:
+      # Basic Configuration
+      - LOGLEVEL=error
+      - TZ=${FEEDER_TZ}
+      
+      # SDR Configuration
+      - READSB_DEVICE_TYPE=rtlsdr
+      - READSB_GAIN=auto
+      - READSB_RTLSDR_DEVICE=${ADSB_SDR_SERIAL}
+      
+      # NMEA GPS Configuration for USB Device
+      - NMEA_GPS_ENABLE=true
+      - GPS_SOURCE=serial
+      - GPS_SERIAL_PORT=/dev/ttyUSB0    # Common for USB GPS mice
+      # - GPS_SERIAL_PORT=/dev/ttyACM0  # Alternative for some devices
+      - GPS_SERIAL_BAUD=9600             # Standard NMEA baud rate
+      - GPS_MIN_DISTANCE=20              # Update if moved >20 meters
+      - GPS_CHECK_INTERVAL=30            # Check every 30 seconds
+      - GPS_DEBUG=false                  # Set to true for troubleshooting
+      
+      # Initial position (used if GPS has no fix yet)
+      - READSB_LAT=${FEEDER_LAT}
+      - READSB_LON=${FEEDER_LONG}
+      - READSB_ALT=${FEEDER_ALT_M}m
+      
+      # Your other configuration...
+      - ULTRAFEEDER_CONFIG=${ULTRAFEEDER_CONFIG}
+      
+    devices:
+      # Pass through the GPS device
+      - /dev/ttyUSB0:/dev/ttyUSB0
+      # Also pass through other USB devices for SDR
+      - /dev/bus/usb:/dev/bus/usb
+      
+    volumes:
+      - /opt/adsb/ultrafeeder/globe_history:/var/globe_history
+      - /opt/adsb/ultrafeeder/graphs1090:/var/lib/collectd
+      - /proc/diskstats:/proc/diskstats:ro
+
+  # Example 2: Network NMEA Stream (e.g., from ship's navigation system)
+  ultrafeeder-network-gps:
+    image: ghcr.io/sdr-enthusiasts/docker-adsb-ultrafeeder
+    container_name: ultrafeeder
+    hostname: ultrafeeder
+    restart: unless-stopped
+    device_cgroup_rules:
+      - "c 189:* rwm"
+    ports:
+      - 8080:80
+    environment:
+      # Basic Configuration
+      - LOGLEVEL=error
+      - TZ=${FEEDER_TZ}
+      
+      # SDR Configuration
+      - READSB_DEVICE_TYPE=rtlsdr
+      - READSB_GAIN=auto
+      - READSB_RTLSDR_DEVICE=${ADSB_SDR_SERIAL}
+      
+      # NMEA GPS Configuration for Network Stream
+      - NMEA_GPS_ENABLE=true
+      - GPS_SOURCE=network
+      - GPS_NETWORK_HOST=192.168.1.100  # IP of NMEA source
+      - GPS_NETWORK_PORT=10110          # Standard NMEA TCP port
+      - GPS_MIN_DISTANCE=20              # Update if moved >20 meters
+      - GPS_CHECK_INTERVAL=30            # Check every 30 seconds
+      
+      # Initial position (used if GPS connection fails)
+      - READSB_LAT=${FEEDER_LAT}
+      - READSB_LON=${FEEDER_LONG}
+      - READSB_ALT=${FEEDER_ALT_M}m
+      
+      # Your other configuration...
+      - ULTRAFEEDER_CONFIG=${ULTRAFEEDER_CONFIG}
+      
+    volumes:
+      - /opt/adsb/ultrafeeder/globe_history:/var/globe_history
+      - /opt/adsb/ultrafeeder/graphs1090:/var/lib/collectd
+      - /proc/diskstats:/proc/diskstats:ro
+      - /dev/bus/usb:/dev/bus/usb
+
+# Common GPS Device Notes:
+# - VK-162 GPS Mouse: Usually /dev/ttyACM0 at 9600 baud
+# - BU-353 GPS Receiver: Usually /dev/ttyUSB0 at 4800 baud
+# - GlobalSat BU-353-S4: Usually /dev/ttyUSB0 at 115200 baud
+# - Generic USB GPS: Try /dev/ttyUSB0 or /dev/ttyACM0 at 9600 baud
+#
+# To identify your GPS device:
+# 1. Unplug GPS, run: ls /dev/tty*
+# 2. Plug in GPS, run: ls /dev/tty* 
+# 3. The new device is your GPS
+#
+# To test GPS output:
+# cat /dev/ttyUSB0  (should show NMEA sentences like $GPGGA...)

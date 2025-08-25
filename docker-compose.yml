@@ -87,6 +87,27 @@ services:
       - TAR1090_USEROUTEAPI=true
       #
       # --------------------------------------------------
+      # NMEA GPS Configuration (Alternative to GPSD):
+      # Uncomment and configure ONE of the following options:
+      #
+      # Option 1: Serial NMEA GPS
+      # - NMEA_GPS_ENABLE=true
+      # - GPS_SOURCE=serial
+      # - GPS_SERIAL_PORT=/dev/ttyUSB0
+      # - GPS_SERIAL_BAUD=9600
+      #
+      # Option 2: Network NMEA GPS
+      # - NMEA_GPS_ENABLE=true
+      # - GPS_SOURCE=network
+      # - GPS_NETWORK_HOST=192.168.1.100
+      # - GPS_NETWORK_PORT=10110
+      #
+      # Common GPS parameters:
+      # - GPS_MIN_DISTANCE=20       # Minimum distance in meters before updating location
+      # - GPS_CHECK_INTERVAL=30     # How often to check for location updates (seconds)
+      # - GPS_DEBUG=true            # Enable debug logging
+      #
+      # --------------------------------------------------
       # GRAPHS1090 (Decoder and System Status Web Page) parameters:
       # The two 978 related parameters should only be included if you are running dump978 for UAT reception (USA only)
       - GRAPHS1090_DARKMODE=true

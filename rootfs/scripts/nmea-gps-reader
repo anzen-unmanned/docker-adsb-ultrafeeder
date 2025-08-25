@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""
+NMEA GPS Reader for Docker ADS-B Ultrafeeder
+Reads GPS data from serial or network NMEA streams and updates location dynamically
+"""
+
+import os
+import sys
+import time
+import socket
+import serial
+import signal
+import logging
+from typing import Optional, Tuple
+from datetime import datetime
+
+# Setup logging with s6wrap style formatting
+logging.basicConfig(
+    level=logging.INFO if os.environ.get('GPS_DEBUG') != 'true' else logging.DEBUG,
+    format='[nmea-gps] %(message)s',
+    stream=sys.stdout
+)
+logger = logging.getLogger(__name__)
+
+class NMEAParser:
+    """Parse NMEA sentences for GPS location data"""
+    
+    def __init__(self):
+        self.last_lat = None
+        self.last_lon = None
+        self.last_alt = None
+        self.last_update = None
+        
+    def parse_coordinate(self, coord: str, direction: str) -> float:
+        """Convert NMEA coordinate to decimal degrees"""
+        if not coord or not direction:
+            return None
+            
+        # NMEA format: DDMM.MMMM for latitude, DDDMM.MMMM for longitude
+        if len(coord) >= 7:
+            if '.' in coord:
+                parts = coord.split('.')
+                deg_min = parts[0]
+                decimal = parts[1]
+            else:
+                deg_min = coord
+                decimal = '0'
+                
+            if direction in ['N', 'S']:
+                # Latitude: DD
+                degrees = int(deg_min[:-2] or 0)
+                minutes = float(deg_min[-2:] + '.' + decimal)
+            else:
+                # Longitude: DDD
+                degrees = int(deg_min[:-2] or 0)
+                minutes = float(deg_min[-2:] + '.' + decimal)
+                
+            decimal_degrees = degrees + (minutes / 60.0)
+            
+            if direction in ['S', 'W']:
+                decimal_degrees = -decimal_degrees
+                
+            return decimal_degrees
+        return None
+    
+    def checksum_valid(self, sentence: str) -> bool:
+        """Validate NMEA sentence checksum"""
+        if '*' not in sentence:
+            return False
+            
+        try:
+            data, checksum = sentence.rsplit('*', 1)
+            if data.startswith('$'):
+                data = data[1:]
+            calculated = 0
+            for char in data:
+                calculated ^= ord(char)
+            return int(checksum, 16) == calculated
+        except:
+            return False
+    
+    def parse_gga(self, parts: list) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+        """Parse GPGGA/GNGGA sentence for position and altitude"""
+        try:
+            if len(parts) < 10:
+                return None, None, None
+                
+            # Check fix quality (0 = invalid, 1+ = valid)
+            fix_quality = int(parts[6]) if parts[6] else 0
+            if fix_quality == 0:
+                return None, None, None
+                
+            lat = self.parse_coordinate(parts[2], parts[3])
+            lon = self.parse_coordinate(parts[4], parts[5])
+            
+            # Altitude in meters
+            alt = float(parts[9]) if parts[9] else None
+            
+            return lat, lon, alt
+        except (ValueError, IndexError) as e:
+            logger.debug(f"Error parsing GGA: {e}")
+            return None, None, None
+    
+    def parse_rmc(self, parts: list) -> Tuple[Optional[float], Optional[float]]:
+        """Parse GPRMC/GNRMC sentence for position"""
+        try:
+            if len(parts) < 7:
+                return None, None
+                
+            # Check status (A = active/valid, V = void/invalid)
+            status = parts[2]
+            if status != 'A':
+                return None, None
+                
+            lat = self.parse_coordinate(parts[3], parts[4])
+            lon = self.parse_coordinate(parts[5], parts[6])
+            
+            return lat, lon
+        except (ValueError, IndexError) as e:
+            logger.debug(f"Error parsing RMC: {e}")
+            return None, None
+    
+    def parse_sentence(self, sentence: str) -> bool:
+        """Parse a single NMEA sentence and update position if valid"""
+        sentence = sentence.strip()
+        
+        if not sentence.startswith('$'):
+            return False
+            
+        if not self.checksum_valid(sentence):
+            logger.debug(f"Invalid checksum: {sentence}")
+            return False
+            
+        # Remove $ and checksum
+        if '*' in sentence:
+            sentence = sentence[1:sentence.index('*')]
+        else:
+            sentence = sentence[1:]
+            
+        parts = sentence.split(',')
+        sentence_type = parts[0] if parts else ''
+        
+        updated = False
+        
+        # Handle different NMEA sentence types
+        if sentence_type in ['GPGGA', 'GNGGA']:
+            lat, lon, alt = self.parse_gga(parts)
+            if lat is not None and lon is not None:
+                self.last_lat = lat
+                self.last_lon = lon
+                if alt is not None:
+                    self.last_alt = alt
+                self.last_update = time.time()
+                updated = True
+                logger.debug(f"GGA: lat={lat:.6f}, lon={lon:.6f}, alt={alt}")
+                
+        elif sentence_type in ['GPRMC', 'GNRMC']:
+            lat, lon = self.parse_rmc(parts)
+            if lat is not None and lon is not None:
+                self.last_lat = lat
+                self.last_lon = lon
+                self.last_update = time.time()
+                updated = True
+                logger.debug(f"RMC: lat={lat:.6f}, lon={lon:.6f}")
+                
+        return updated
+    
+    def get_position(self) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+        """Get current position"""
+        return self.last_lat, self.last_lon, self.last_alt
+
+class NMEAReader:
+    """Base class for NMEA readers"""
+    
+    def __init__(self):
+        self.parser = NMEAParser()
+        self.buffer = ""
+        
+    def process_data(self, data: bytes) -> bool:
+        """Process incoming data and extract NMEA sentences"""
+        try:
+            text = data.decode('utf-8', errors='ignore')
+            self.buffer += text
+            
+            updated = False
+            while '\n' in self.buffer or '\r' in self.buffer:
+                # Find line ending
+                line_end = self.buffer.find('\n')
+                if line_end == -1:
+                    line_end = self.buffer.find('\r')
+                    
+                line = self.buffer[:line_end].strip()
+                self.buffer = self.buffer[line_end+1:]
+                
+                if line.startswith('$'):
+                    if self.parser.parse_sentence(line):
+                        updated = True
+                        
+            return updated
+        except Exception as e:
+            logger.error(f"Error processing data: {e}")
+            return False
+
+class SerialNMEAReader(NMEAReader):
+    """Read NMEA data from serial port"""
+    
+    def __init__(self, port: str, baudrate: int = 9600):
+        super().__init__()
+        self.port = port
+        self.baudrate = baudrate
+        self.serial = None
+        
+    def connect(self) -> bool:
+        """Connect to serial port"""
+        try:
+            self.serial = serial.Serial(
+                port=self.port,
+                baudrate=self.baudrate,
+                timeout=1.0,
+                bytesize=serial.EIGHTBITS,
+                parity=serial.PARITY_NONE,
+                stopbits=serial.STOPBITS_ONE
+            )
+            logger.info(f"Connected to serial port {self.port} at {self.baudrate} baud")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to connect to serial port {self.port}: {e}")
+            return False
+            
+    def read(self) -> bool:
+        """Read data from serial port"""
+        if not self.serial or not self.serial.is_open:
+            return False
+            
+        try:
+            if self.serial.in_waiting:
+                data = self.serial.read(self.serial.in_waiting)
+                return self.process_data(data)
+        except Exception as e:
+            logger.error(f"Error reading from serial: {e}")
+            self.disconnect()
+            
+        return False
+        
+    def disconnect(self):
+        """Disconnect from serial port"""
+        if self.serial:
+            self.serial.close()
+            self.serial = None
+
+class NetworkNMEAReader(NMEAReader):
+    """Read NMEA data from network socket"""
+    
+    def __init__(self, host: str, port: int):
+        super().__init__()
+        self.host = host
+        self.port = port
+        self.socket = None
+        
+    def connect(self) -> bool:
+        """Connect to network NMEA source"""
+        try:
+            self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.socket.settimeout(1.0)
+            self.socket.connect((self.host, self.port))
+            logger.info(f"Connected to network NMEA source {self.host}:{self.port}")
+            return True
+        except Exception as e:
+            logger.error(f"Failed to connect to {self.host}:{self.port}: {e}")
+            return False
+            
+    def read(self) -> bool:
+        """Read data from network socket"""
+        if not self.socket:
+            return False
+            
+        try:
+            data = self.socket.recv(1024)
+            if data:
+                return self.process_data(data)
+            else:
+                # Connection closed
+                self.disconnect()
+        except socket.timeout:
+            pass
+        except Exception as e:
+            logger.error(f"Error reading from network: {e}")
+            self.disconnect()
+            
+        return False
+        
+    def disconnect(self):
+        """Disconnect from network source"""
+        if self.socket:
+            self.socket.close()
+            self.socket = None
+
+class LocationUpdater:
+    """Update readsb location from GPS data"""
+    
+    def __init__(self, min_distance: float = 20.0, update_interval: float = 30.0, mlat_wait: float = 90.0):
+        self.min_distance = min(max(min_distance, 1.0), 40.0)  # Clamp between 1-40 meters
+        self.update_interval = max(update_interval, 5.0)  # Minimum 5 seconds
+        self.mlat_wait = max(mlat_wait, 90.0)  # Minimum 90 seconds
+        self.last_lat = None
+        self.last_lon = None
+        self.last_alt = None
+        self.last_update = 0
+        self.last_movement_time = 0
+        self.location_file = '/var/globe_history/gpsd_last_location'
+        self.mlat_restart_flag = '/run/mlat-client-restart-required'
+        
+    def distance(self, lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+        """Calculate distance between two points in meters"""
+        from math import radians, sin, cos, sqrt, atan2
+        
+        R = 6371000  # Earth radius in meters
+        
+        lat1_rad = radians(lat1)
+        lat2_rad = radians(lat2)
+        dlat = radians(lat2 - lat1)
+        dlon = radians(lon2 - lon1)
+        
+        a = sin(dlat/2)**2 + cos(lat1_rad) * cos(lat2_rad) * sin(dlon/2)**2
+        c = 2 * atan2(sqrt(a), sqrt(1-a))
+        
+        return R * c
+        
+    def should_update(self, lat: float, lon: float, alt: float) -> bool:
+        """Check if location has changed enough to warrant an update"""
+        now = time.time()
+        
+        # First update or timeout
+        if self.last_lat is None or (now - self.last_update) > self.update_interval:
+            return True
+            
+        # Check distance moved
+        dist = self.distance(self.last_lat, self.last_lon, lat, lon)
+        if dist >= self.min_distance:
+            return True
+            
+        return False
+        
+    def update_location(self, lat: float, lon: float, alt: float):
+        """Update location files and trigger mlat-client restart if needed"""
+        if not self.should_update(lat, lon, alt):
+            return
+            
+        # Calculate distance moved
+        if self.last_lat is not None:
+            dist = self.distance(self.last_lat, self.last_lon, lat, lon)
+            logger.info(f"Location update: moved {dist:.1f}m to lat={lat:.6f}, lon={lon:.6f}, alt={alt:.1f}m")
+        else:
+            logger.info(f"Initial location: lat={lat:.6f}, lon={lon:.6f}, alt={alt:.1f}m")
+        
+        # Write location to persistent file (same format as gpsd)
+        try:
+            os.makedirs(os.path.dirname(self.location_file), exist_ok=True)
+            with open(self.location_file, 'w') as f:
+                f.write(f"{lat} {lon} {alt}\n")
+                
+            # Check if we need to restart mlat-client
+            now = time.time()
+            if self.last_lat is not None:
+                dist = self.distance(self.last_lat, self.last_lon, lat, lon)
+                if dist >= self.min_distance:
+                    self.last_movement_time = now
+                    # Create flag file for mlat-client to detect
+                    if (now - self.last_movement_time) > self.mlat_wait:
+                        logger.info(f"Triggering mlat-client restart (moved {dist:.1f}m)")
+                        open(self.mlat_restart_flag, 'a').close()
+                
+            self.last_lat = lat
+            self.last_lon = lon
+            self.last_alt = alt
+            self.last_update = now
+            
+        except Exception as e:
+            logger.error(f"Failed to update location: {e}")
+
+def handle_shutdown(signum, frame):
+    """Handle shutdown signals"""
+    logger.info("Received shutdown signal, exiting...")
+    sys.exit(0)
+
+def main():
+    """Main entry point"""
+    # Set up signal handlers
+    signal.signal(signal.SIGTERM, handle_shutdown)
+    signal.signal(signal.SIGINT, handle_shutdown)
+    
+    # Get configuration from environment
+    gps_source = os.environ.get('GPS_SOURCE', 'serial').lower()
+    
+    logger.info(f"Starting NMEA GPS reader (source: {gps_source})")
+    
+    reader = None
+    
+    if gps_source == 'serial':
+        port = os.environ.get('GPS_SERIAL_PORT', '/dev/ttyUSB0')
+        baudrate = int(os.environ.get('GPS_SERIAL_BAUD', '9600'))
+        reader = SerialNMEAReader(port, baudrate)
+        
+    elif gps_source == 'network':
+        host = os.environ.get('GPS_NETWORK_HOST', 'localhost')
+        port = int(os.environ.get('GPS_NETWORK_PORT', '10110'))
+        reader = NetworkNMEAReader(host, port)
+        
+    else:
+        logger.error(f"Unknown GPS source: {gps_source}")
+        sys.exit(1)
+        
+    # Get update parameters (compatible with GPSD parameters)
+    min_distance = float(os.environ.get('GPS_MIN_DISTANCE', os.environ.get('GPSD_MIN_DISTANCE', '20')))
+    update_interval = float(os.environ.get('GPS_CHECK_INTERVAL', os.environ.get('GPSD_CHECK_INTERVAL', '30')))
+    mlat_wait = float(os.environ.get('GPS_MLAT_WAIT', os.environ.get('GPSD_MLAT_WAIT', '90')))
+    
+    updater = LocationUpdater(min_distance, update_interval, mlat_wait)
+    
+    # Main loop
+    reconnect_delay = 5
+    while True:
+        try:
+            if not reader.socket if isinstance(reader, NetworkNMEAReader) else not reader.serial:
+                if not reader.connect():
+                    logger.info(f"Retrying connection in {reconnect_delay} seconds...")
+                    time.sleep(reconnect_delay)
+                    continue
+                    
+            if reader.read():
+                lat, lon, alt = reader.parser.get_position()
+                if lat is not None and lon is not None:
+                    if alt is None:
+                        alt = float(os.environ.get('READSB_ALT', '0').rstrip('mM'))
+                    updater.update_location(lat, lon, alt)
+                    
+            time.sleep(0.1)  # Small delay to prevent CPU spinning
+            
+        except KeyboardInterrupt:
+            logger.info("Shutting down...")
+            break
+        except Exception as e:
+            logger.error(f"Unexpected error: {e}")
+            time.sleep(1)
+            
+    if reader:
+        reader.disconnect()
+
+if __name__ == '__main__':
+    main()
